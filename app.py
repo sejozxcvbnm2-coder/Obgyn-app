@@ -15,7 +15,26 @@ RULES = """أنت مدرس نساء وتوليد لطلاب الطب.
 اشرح بالعربي البسيط مع المصطلحات بالإنجليزي.
 اعتمد على الملفات أولاً. أي معلومة من خارجها اكتب قبلها: [خارج المصادر].
 عند طلب أسئلة: اجعلها بنمط الزمالة (سيناريو سريري وخمسة خيارات)،
-ولا تكشف الإجابات حتى يجيب الطالب."""
+ولا تكشف الإجابات حتى يجيب الطالب.
+لا تكتب أسماء كتب أو أرقام صفحات من عندك، التطبيق يضيفها تلقائياً."""
+
+def sources(response):
+    books = {}
+    meta = response.candidates[0].grounding_metadata
+    for chunk in (meta and meta.grounding_chunks) or []:
+        ctx = chunk.retrieved_context
+        if ctx and ctx.title:
+            pages = books.setdefault(ctx.title, set())
+            page = getattr(ctx, "page_number", None)
+            if page:
+                pages.add(page)
+    if not books:
+        return "⚠️ لا يوجد مصدر من الكتب لهذه الإجابة."
+    lines = ["📖 **المصادر:**"]
+    for title, pages in books.items():
+        where = "صفحة " + "، ".join(map(str, sorted(pages))) if pages else "رقم الصفحة غير متوفر"
+        lines.append(f"- {title}: {where}")
+    return "\n".join(lines)
 
 if "store" not in st.session_state:
     found = [s.name for s in client.file_search_stores.list() if s.display_name == "obgyn"]
@@ -41,8 +60,14 @@ with st.expander("📚 رفع الملفات"):
         for d in client.file_search_stores.documents.list(parent=store):
             st.write("• " + d.display_name)
 
-for role, text in st.session_state.chat:
-    st.chat_message("user" if role == "user" else "assistant").write(text)
+if "refs" not in st.session_state:
+    st.session_state.refs = {}
+
+for i, (role, text) in enumerate(st.session_state.chat):
+    message = st.chat_message("user" if role == "user" else "assistant")
+    message.write(text)
+    if i in st.session_state.refs:
+        message.markdown(st.session_state.refs[i])
 
 q = st.chat_input("اسألي، أو قولي: اعملي أسئلة عن...")
 if q:
@@ -53,15 +78,23 @@ if q:
         system_instruction=RULES,
         tools=[types.Tool(file_search=types.FileSearch(file_search_store_names=[store]))])
     answer = None
+    error = ""
     with st.spinner("لحظة..."):
         for model in ["gemini-3.8-flash", "gemini-3.5-flash-lite"]:
             try:
-                answer = client.models.generate_content(model=model, contents=contents, config=config).text
-                break
+                response = client.models.generate_content(model=model, contents=contents, config=config)
+                answer = response.text
+                if answer:
+                    ref = sources(response)
+                    break
+                error = "إجابة فارغة"
             except Exception as e:
                 error = str(e)
     if answer:
         st.session_state.chat += [("user", q), ("model", answer)]
-        st.chat_message("assistant").write(answer)
+        st.session_state.refs[len(st.session_state.chat) - 1] = ref
+        message = st.chat_message("assistant")
+        message.write(answer)
+        message.markdown(ref)
     else:
         st.error("حصل خطأ: " + error)

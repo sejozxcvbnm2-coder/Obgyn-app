@@ -86,7 +86,10 @@ if q:
     answer = None
     error = ""
     with st.spinner("لحظة..."):
-        for model in ["gemini-3.8-flash", "gemini-3.5-flash-lite"]:
+        models = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"]
+        for attempt, model in enumerate(models * 2):
+            if attempt == len(models):
+                time.sleep(10)
             try:
                 response = client.models.generate_content(model=model, contents=contents, config=config)
                 answer = response.text
@@ -103,4 +106,9 @@ if q:
         message.write(answer)
         message.markdown(ref)
     else:
-        st.error("حصل خطأ: " + error)
+        if "503" in error:
+            st.error("في ضغط على Google هسي. انتظري دقيقتين وأرسلي السؤال تاني.")
+        elif "429" in error:
+            st.error("وصلنا حد الأسئلة المجاني. جربوا بعدين أو بكرة.")
+        else:
+            st.error("حصل خطأ: " + error)

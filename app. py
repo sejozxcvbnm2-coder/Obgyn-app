@@ -1,0 +1,67 @@
+import os, tempfile, time
+import streamlit as st
+from google import genai
+from google.genai import types
+
+st.set_page_config(page_title="نساء وتوليد", page_icon="🤰")
+st.title("🤰 مساعد النساء والتوليد")
+
+if st.text_input("كلمة السر", type="password") != st.secrets["APP_PASSWORD"]:
+    st.stop()
+
+client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
+
+RULES = """أنت مدرس نساء وتوليد لطلاب الطب.
+اشرح بالعربي البسيط مع المصطلحات بالإنجليزي.
+اعتمد على الملفات أولاً. أي معلومة من خارجها اكتب قبلها: [خارج المصادر].
+عند طلب أسئلة: اجعلها بنمط الزمالة (سيناريو سريري وخمسة خيارات)،
+ولا تكشف الإجابات حتى يجيب الطالب."""
+
+if "store" not in st.session_state:
+    found = [s.name for s in client.file_search_stores.list() if s.display_name == "obgyn"]
+    st.session_state.store = found[0] if found else client.file_search_stores.create(config={"display_name": "obgyn"}).name
+    st.session_state.chat = []
+store = st.session_state.store
+
+with st.expander("📚 رفع الملفات"):
+    files = st.file_uploader("اختاري الملفات", type=["pdf", "docx", "pptx", "txt"], accept_multiple_files=True)
+    if st.button("رفع") and files:
+        for f in files:
+            with st.spinner("جاري رفع " + f.name):
+                with tempfile.NamedTemporaryFile(delete=False, suffix=os.path.splitext(f.name)[1]) as t:
+                    t.write(f.getvalue())
+                op = client.file_search_stores.upload_to_file_search_store(
+                    file=t.name, file_search_store_name=store, config={"display_name": f.name})
+                while not op.done:
+                    time.sleep(5)
+                    op = client.operations.get(op)
+                os.remove(t.name)
+            st.success("تم رفع " + f.name)
+    if st.button("عرض الملفات المحفوظة"):
+        for d in client.file_search_stores.documents.list(parent=store):
+            st.write("• " + d.display_name)
+
+for role, text in st.session_state.chat:
+    st.chat_message("user" if role == "user" else "assistant").write(text)
+
+q = st.chat_input("اسألي، أو قولي: اعملي أسئلة عن...")
+if q:
+    st.chat_message("user").write(q)
+    history = st.session_state.chat[-8:] + [("user", q)]
+    contents = [types.Content(role=r, parts=[types.Part(text=x)]) for r, x in history]
+    config = types.GenerateContentConfig(
+        system_instruction=RULES,
+        tools=[types.Tool(file_search=types.FileSearch(file_search_store_names=[store]))])
+    answer = None
+    with st.spinner("لحظة..."):
+        for model in ["gemini-3.8-flash", "gemini-3.5-flash-lite"]:
+            try:
+                answer = client.models.generate_content(model=model, contents=contents, config=config).text
+                break
+            except Exception as e:
+                error = str(e)
+    if answer:
+        st.session_state.chat += [("user", q), ("model", answer)]
+        st.chat_message("assistant").write(answer)
+    else:
+        st.error("حصل خطأ: " + error)

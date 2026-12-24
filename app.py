@@ -42,23 +42,29 @@ if "store" not in st.session_state:
     st.session_state.chat = []
 store = st.session_state.store
 
-with st.expander("📚 رفع الملفات"):
-    files = st.file_uploader("اختاري الملفات", type=["pdf", "docx", "pptx", "txt"], accept_multiple_files=True)
-    if st.button("رفع") and files:
-        for f in files:
-            with st.spinner("جاري رفع " + f.name):
-                with tempfile.NamedTemporaryFile(delete=False, suffix=os.path.splitext(f.name)[1]) as t:
-                    t.write(f.getvalue())
-                op = client.file_search_stores.upload_to_file_search_store(
-                    file=t.name, file_search_store_name=store, config={"display_name": f.name})
-                while not op.done:
-                    time.sleep(5)
-                    op = client.operations.get(op)
-                os.remove(t.name)
-            st.success("تم رفع " + f.name)
-    if st.button("عرض الملفات المحفوظة"):
+with st.expander("📚 إدارة الملفات (للمشرفة فقط)"):
+    admin = st.secrets.get("ADMIN_PASSWORD")
+    if admin and st.text_input("كلمة سر المشرفة", type="password") == admin:
+        files = st.file_uploader("اختاري الملفات", type=["pdf", "docx", "pptx", "txt"], accept_multiple_files=True)
+        if st.button("رفع") and files:
+            for f in files:
+                with st.spinner("جاري رفع " + f.name):
+                    with tempfile.NamedTemporaryFile(delete=False, suffix=os.path.splitext(f.name)[1]) as t:
+                        t.write(f.getvalue())
+                    op = client.file_search_stores.upload_to_file_search_store(
+                        file=t.name, file_search_store_name=store, config={"display_name": f.name})
+                    while not op.done:
+                        time.sleep(5)
+                        op = client.operations.get(op)
+                    os.remove(t.name)
+                st.success("تم رفع " + f.name)
+
+        st.subheader("الملفات المحفوظة")
         for d in client.file_search_stores.documents.list(parent=store):
             st.write("• " + d.display_name)
+            if st.button("🗑️ حذف", key=d.name):
+                client.file_search_stores.documents.delete(name=d.name, config={"force": True})
+                st.rerun()
 
 if "refs" not in st.session_state:
     st.session_state.refs = {}

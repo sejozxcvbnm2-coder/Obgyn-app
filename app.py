@@ -1,4 +1,4 @@
-import os, re, tempfile, time, uuid
+import html, os, re, tempfile, time, uuid
 import streamlit as st
 import streamlit.components.v1 as components
 import json
@@ -162,12 +162,48 @@ def show(box, text):
             except Exception:
                 box.code(piece)
 
+def to_page(text):
+    """يحول الإجابة لصفحة تتقري في التلفون بدون نت"""
+    text = re.sub(r"```(?:dot|graphviz).*?```", "(الخريطة الذهنية بتظهر داخل التطبيق بس)", text, flags=re.S)
+    out, table = [], False
+    for line in html.escape(text).split("\n"):
+        line = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", line.strip()).replace("&lt;br&gt;", "<br>")
+        if line.startswith("|"):
+            if not table:
+                out.append("<table>")
+                table = True
+            if not re.fullmatch(r"[|:\- ]+", line):
+                out.append("<tr>" + "".join(f'<td dir="auto">{c.strip()}</td>' for c in line.strip("|").split("|")) + "</tr>")
+            continue
+        if table:
+            out.append("</table>")
+            table = False
+        head = re.match(r"(#{1,4}) (.*)", line)
+        if head:
+            out.append(f'<h3 dir="auto">{head[2]}</h3>')
+        elif line:
+            out.append('<p dir="auto">' + re.sub(r"^[*-] ", "• ", line) + "</p>")
+    if table:
+        out.append("</table>")
+    return ('<!DOCTYPE html><html dir="rtl"><head><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width, initial-scale=1">'
+            "<style>body{font-family:sans-serif;padding:12px;line-height:1.7}table{border-collapse:collapse;display:block;overflow-x:auto}"
+            "td{border:1px solid #999;padding:6px;min-width:90px;vertical-align:top}</style></head><body>" + "".join(out) + "</body></html>")
+
+def download(box, i, text, ref):
+    title = st.session_state.chat[i - 1][1][:60]
+    body = "## " + title + "\n" + text + "\n\n" + (ref or "")
+    box.download_button("⬇️ نزّل (للقراءة بدون نت)", to_page(body), file_name=f"study-{current['id'][:4]}-{i}.html",
+                        mime="text/html", key=f"dl{current['id']}{i}", on_click="ignore")
+
 chat_area = st.container()
 for i, (role, text) in enumerate(st.session_state.chat):
     message = chat_area.chat_message("user" if role == "user" else "assistant")
     show(message, text)
     if str(i) in st.session_state.refs:
         message.markdown(st.session_state.refs[str(i)])
+    if role != "user" and i > 0:
+        download(message, i, text, st.session_state.refs.get(str(i)))
 
 quick = None
 topic = st.text_input("الموضوع", placeholder="مثلًا: Placenta previa")
@@ -312,6 +348,7 @@ if q:
         live.empty()
         show(message, answer)
         message.markdown(ref)
+        download(message, len(st.session_state.chat) - 1, answer, ref)
     else:
         live.empty()
         if "503" in error:

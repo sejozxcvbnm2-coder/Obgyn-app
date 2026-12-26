@@ -32,6 +32,37 @@ RULES = """أنت مدرس نساء وتوليد لطلاب الطب.
 اعمل جداول عند المقارنة أو لو طلبها الطالب.
 لا تكتب أسماء كتب أو أرقام صفحات من عندك، التطبيق يضيفها تلقائياً."""
 
+def with_marks(response):
+    """يحط رقم المصدر جنب كل معلومة، حسب ربط Google نفسه"""
+    text = response.text or ""
+    meta = response.candidates[0].grounding_metadata if response.candidates else None
+    chunks = (meta and meta.grounding_chunks) or []
+    numbers, marks = {}, {}
+    data = text.encode("utf-8")
+    for support in (meta and getattr(meta, "grounding_supports", None)) or []:
+        end = support.segment.end_index if support.segment else None
+        if not end or end > len(data):
+            continue
+        for i in support.grounding_chunk_indices or []:
+            ctx = chunks[i].retrieved_context if i < len(chunks) else None
+            if not ctx or not ctx.title:
+                continue
+            page = getattr(ctx, "page_number", None)
+            name = ctx.title + (f"، صفحة {page}" if page else "")
+            n = numbers.setdefault(name, len(numbers) + 1)
+            marks.setdefault(end, set()).add(n)
+    placed = {}
+    for end, found in marks.items():
+        # داخل الجدول الرقم لازم يكون قبل آخر خط
+        head = data[:end].rstrip()
+        at = len(head) - 1 if head.endswith(b"|") else end
+        placed.setdefault(at, set()).update(found)
+    for at in sorted(placed, reverse=True):
+        tag = " [" + ",".join(map(str, sorted(placed[at]))) + "]"
+        data = data[:at] + tag.encode() + data[at:]
+    legend = "\n".join(f"- [{n}] {name}" for name, n in numbers.items())
+    return data.decode("utf-8", errors="ignore"), ("📖 **المصادر حسب الرقم:**\n" + legend) if legend else None
+
 def sources(responses):
     books = {}
     found = []
@@ -185,6 +216,33 @@ with st.expander("🖼️ افهم الصورة"):
             else:
                 quick = "اختبرني على العلامات في الصورة المرفقة: اسألني سؤالاً واحداً كل مرة ولا تكشف الإجابة حتى أجاوب."
 
+compiling = False
+with st.expander("📚 التجميعات"):
+    kinds = {
+        "💊 الأدوية": "جمّع كل الأدوية في جدول: الدواء، استخدامه، المرض، الأضرار، موانع الاستعمال.",
+        "🩹 كل العلاجات": "جمّع علاج كل مرض في جدول: المرض، العلاج الأولي، العلاج النهائي.",
+        "🔪 العمليات والعلاج الجراحي": "جمّع كل العلاجات الجراحية بالترتيب حسب الدروس في جدول: العملية، المرض، دواعيها وأسبابها، خطواتها المهمة، مضاعفاتها.",
+        "⚖️ الأمراض المتشابهة": "حدد الأمراض المتشابهة وقارن بين كل مجموعة في جدول: الأعراض، العلامات، التشخيص، العلاج، وأهم فرق.",
+        "↔️ الأمراض العكس بعض": "حدد الأمراض أو الحالات العكس بعض وقارنها في جدول يوضح التضاد.",
+        "🔗 المشترك بين الدروس": "طلع المشترك بين الأمراض: نفس العلاج، نفس الأسباب، نفس الأعراض، نفس الفحص. جدول لكل نوع.",
+    }
+    if "names" not in st.session_state:
+        try:
+            st.session_state.names = sorted(d.display_name for d in client.file_search_stores.documents.list(parent=store))
+        except Exception:
+            st.session_state.names = []
+    kind = st.selectbox("نوع التجميع", list(kinds))
+    lesson = st.selectbox("من ياتو ملف؟", ["كل الملفات"] + st.session_state.names)
+    focus = st.text_input("موضوع معين (اختياري)", key="focus")
+    if st.button("جمّع لي", use_container_width=True):
+        compiling = True
+        quick = kinds[kind]
+        if lesson != "كل الملفات":
+            quick += f" من الملف: {lesson} فقط."
+        if focus:
+            quick += f" ركز على: {focus}."
+        quick += " استخدم الملفات فقط، وما تضيف معلومة من برة. المعلومة الما موجودة اكتب مكانها (غير مذكور). وفي الآخر اكتب إذا في أجزاء ممكن تكون ما اتغطت."
+
 q = st.chat_input("أو اكتب سؤالك هنا...") or quick
 if q:
     chat_area.chat_message("user").write(q)
@@ -203,16 +261,29 @@ if q:
     message = chat_area.chat_message("assistant")
     live = message.empty()
     live.markdown("⏳ لحظة...")
+    if compiling:
+        live.markdown("⏳ بجمّع من الملفات، ممكن ياخد دقيقة...")
+        contents = contents[-1:]
+        has_picture = False
+        contents = [types.Content(role="user", parts=[types.Part(text=q)])]
+        config = types.GenerateContentConfig(
+            system_instruction=RULES,
+            tools=[types.Tool(file_search=types.FileSearch(file_search_store_names=[store], top_k=40))],
+            http_options=types.HttpOptions(timeout=150000))
     models = ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.6-flash"]
     for model in models:
         try:
             # الإجابة تنزل أول بأول
             parts, text = [], ""
             try:
-                for piece in client.models.generate_content_stream(model=model, contents=contents, config=config):
-                    parts.append(piece)
-                    text += piece.text or ""
-                    live.markdown(text)
+                if compiling:
+                    parts = [client.models.generate_content(model=model, contents=contents, config=config)]
+                    text, legend = with_marks(parts[0])
+                else:
+                    for piece in client.models.generate_content_stream(model=model, contents=contents, config=config):
+                        parts.append(piece)
+                        text += piece.text or ""
+                        live.markdown(text)
             except Exception:
                 if text:
                     text += "\n\n⚠️ الاتصال انقطع وما اكتملت الإجابة."
@@ -224,7 +295,7 @@ if q:
                     text = parts[0].text or ""
             answer = text
             if answer:
-                ref = sources(parts)
+                ref = (compiling and legend) or sources(parts)
                 break
             error = "إجابة فارغة"
         except Exception as e:

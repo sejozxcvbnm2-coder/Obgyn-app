@@ -196,14 +196,6 @@ def download(box, i, text, ref):
     box.download_button("⬇️ نزّل (للقراءة بدون نت)", to_page(body), file_name=f"study-{current['id'][:4]}-{i}.html",
                         mime="text/html", key=f"dl{current['id']}{i}", on_click="ignore")
 
-chat_area = st.container()
-for i, (role, text) in enumerate(st.session_state.chat):
-    message = chat_area.chat_message("user" if role == "user" else "assistant")
-    show(message, text)
-    if str(i) in st.session_state.refs:
-        message.markdown(st.session_state.refs[str(i)])
-    if role != "user" and i > 0:
-        download(message, i, text, st.session_state.refs.get(str(i)))
 
 quick = None
 topic = st.text_input("الموضوع", placeholder="مثلًا: Placenta previa")
@@ -282,6 +274,15 @@ with st.expander("📚 التجميعات"):
         if focus:
             quick += f" ركز على: {focus}."
         quick += " استخدم الملفات فقط، وما تضيف معلومة من برة. المعلومة الما موجودة اكتب مكانها (غير مذكور). وفي الآخر اكتب إذا في أجزاء ممكن تكون ما اتغطت."
+
+chat_area = st.container()
+for i, (role, text) in enumerate(st.session_state.chat):
+    message = chat_area.chat_message("user" if role == "user" else "assistant")
+    show(message, text)
+    if str(i) in st.session_state.refs:
+        message.markdown(st.session_state.refs[str(i)])
+    if role != "user" and i > 0:
+        download(message, i, text, st.session_state.refs.get(str(i)))
 
 q = st.chat_input("أو اكتب سؤالك هنا...") or quick
 if q:

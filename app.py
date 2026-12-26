@@ -1,27 +1,44 @@
-import os, tempfile, time
+import os, re, tempfile, time, uuid
 import streamlit as st
+import streamlit.components.v1 as components
+import json
 from google import genai
 from google.genai import types
 
 st.set_page_config(page_title="نساء وتوليد", page_icon="🤰")
 st.title("🤰 مساعد النساء والتوليد")
 
-if st.text_input("كلمة السر", type="password") != st.secrets["APP_PASSWORD"]:
+def secret(name):
+    return os.environ.get(name) or st.secrets.get(name)
+
+entered = st.text_input("كلمة السر", type="password")
+if entered != secret("APP_PASSWORD"):
+    if entered:
+        st.error("كلمة السر غلط. اتأكد من الحروف الكبيرة والصغيرة والأرقام الإنجليزية.")
     st.stop()
 
-client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
+client = genai.Client(api_key=secret("GEMINI_API_KEY"), http_options=types.HttpOptions(timeout=60000))
 
 RULES = """أنت مدرس نساء وتوليد لطلاب الطب.
 اشرح بالعربي البسيط مع المصطلحات بالإنجليزي.
 اعتمد على الملفات أولاً. أي معلومة من خارجها اكتب قبلها: [خارج المصادر].
+لو الإجابة غير موجودة في الملفات، جاوب مباشرة حسب أحدث guideline تعرفه، وابدأ بسطر: ⚠️ [خارج المصادر] الإجابة حسب guideline، مع اسم الجهة وسنة الإصدار.
+لا تخترع اسم guideline أو سنة، ولو ما متأكد إنها أحدث نسخة قل ذلك.
+لو المعلومة من guideline يختلف عن الملفات، وضح الاختلاف.
 عند طلب أسئلة: اجعلها بنمط الزمالة (سيناريو سريري وخمسة خيارات)،
 ولا تكشف الإجابات حتى يجيب الطالب.
+لو الكلام في الملف غير واضح قل ذلك.
+ركز على ما كُتب عليه مهم أو IMPORTANT أو MCQ.
+اعمل جداول عند المقارنة أو لو طلبها الطالب.
 لا تكتب أسماء كتب أو أرقام صفحات من عندك، التطبيق يضيفها تلقائياً."""
 
-def sources(response):
+def sources(responses):
     books = {}
-    meta = response.candidates[0].grounding_metadata
-    for chunk in (meta and meta.grounding_chunks) or []:
+    found = []
+    for r in responses:
+        meta = r.candidates[0].grounding_metadata if r.candidates else None
+        found += (meta and meta.grounding_chunks) or []
+    for chunk in found:
         ctx = chunk.retrieved_context
         if ctx and ctx.title:
             pages = books.setdefault(ctx.title, set())
@@ -29,7 +46,7 @@ def sources(response):
             if page:
                 pages.add(page)
     if not books:
-        return "⚠️ لا يوجد مصدر من الكتب لهذه الإجابة."
+        return "⚠️ هذه الإجابة ما من ملفاتك. هي من معرفة الذكاء الاصطناعي، وقد لا تكون حسب أحدث guideline، فتأكد منها."
     lines = ["📖 **المصادر:**"]
     for title, pages in books.items():
         where = "صفحة " + "، ".join(map(str, sorted(pages))) if pages else "رقم الصفحة غير متوفر"
@@ -39,11 +56,10 @@ def sources(response):
 if "store" not in st.session_state:
     found = [s.name for s in client.file_search_stores.list() if s.display_name == "obgyn"]
     st.session_state.store = found[0] if found else client.file_search_stores.create(config={"display_name": "obgyn"}).name
-    st.session_state.chat = []
 store = st.session_state.store
 
 with st.expander("📚 إدارة الملفات (للمشرفة فقط)"):
-    admin = st.secrets.get("ADMIN_PASSWORD")
+    admin = secret("ADMIN_PASSWORD")
     if admin and st.text_input("كلمة سر المشرفة", type="password") == admin:
         files = st.file_uploader("اختاري الملفات", type=["pdf", "docx", "pptx", "txt"], accept_multiple_files=True)
         if st.button("رفع") and files:
@@ -66,49 +82,187 @@ with st.expander("📚 إدارة الملفات (للمشرفة فقط)"):
                 client.file_search_stores.documents.delete(name=d.name, config={"force": True})
                 st.rerun()
 
-if "refs" not in st.session_state:
-    st.session_state.refs = {}
+# حفظ الدردشات في متصفح كل شخص
+history_box = st.components.v2.component("history_box", js="""
+export default function({ data, setStateValue }) {
+  if (data.chats === null) {
+    let v = "[]";
+    try { v = localStorage.getItem("my_chats") || "[]"; } catch (e) {}
+    setStateValue("saved", v);
+  } else {
+    try { localStorage.setItem("my_chats", data.chats); } catch (e) {}
+  }
+}
+""")
 
+def new_chat():
+    return {"id": uuid.uuid4().hex, "chat": [], "refs": {}}
+
+if "chats" not in st.session_state:
+    st.session_state.chats = [new_chat()]
+    st.session_state.current = st.session_state.chats[0]["id"]
+    st.session_state.loaded = False
+
+with st.expander("💬 دردشاتي"):
+    if st.button("➕ دردشة جديدة", use_container_width=True):
+        fresh = new_chat()
+        st.session_state.chats = [fresh] + [c for c in st.session_state.chats if c["chat"]]
+        st.session_state.current = fresh["id"]
+        st.rerun()
+    for c in st.session_state.chats:
+        if c["chat"]:
+            mark = "👉 " if c["id"] == st.session_state.current else ""
+            if st.button(mark + c["chat"][0][1][:40], key="open" + c["id"], use_container_width=True):
+                st.session_state.current = c["id"]
+                st.rerun()
+
+current = next(c for c in st.session_state.chats if c["id"] == st.session_state.current)
+st.session_state.chat = current["chat"]
+st.session_state.refs = current["refs"]
+
+def show(box, text):
+    for n, piece in enumerate(re.split(r"```(?:dot|graphviz)[ \t]*\n(.*?)```", text, flags=re.S)):
+        if n % 2 == 0:
+            if piece.strip():
+                box.markdown(piece)
+        else:
+            try:
+                box.graphviz_chart(piece, use_container_width=True)
+            except Exception:
+                box.code(piece)
+
+chat_area = st.container()
 for i, (role, text) in enumerate(st.session_state.chat):
-    message = st.chat_message("user" if role == "user" else "assistant")
-    message.write(text)
-    if i in st.session_state.refs:
-        message.markdown(st.session_state.refs[i])
+    message = chat_area.chat_message("user" if role == "user" else "assistant")
+    show(message, text)
+    if str(i) in st.session_state.refs:
+        message.markdown(st.session_state.refs[str(i)])
 
-q = st.chat_input("اسألي، أو قولي: اعملي أسئلة عن...")
+quick = None
+topic = st.text_input("الموضوع", placeholder="مثلًا: Placenta previa")
+asks = {
+    "📖 اشرح لي": "اشرح لي {} ببساطة جزء جزء.",
+    "⏱️ عندي ١٠ دقايق": "عندي ١٠ دقايق: أعطني أهم نقاط {} باختصار و3 أسئلة سريعة.",
+    "⭐ المهم": "طلع كل الكلام المهم في {} في نقاط قصيرة للحفظ.",
+    "❓ أسئلة": "اعمل 5 أسئلة عن {}.",
+    "🧠 خريطة ذهنية": "اعمل خريطة ذهنية عن {} تربط الأسباب بالأعراض والتشخيص والعلاج. اكتبها كـ Graphviz داخل ```dot بالشكل digraph مع rankdir=LR، والعقد قصيرة جداً بالمصطلحات الإنجليزية وبين علامتي تنصيص، وما تزيد عن 25 عقدة. بعدها سطرين شرح.",
+    "🩺 حالة سريرية": "ابدأ معي حالة سريرية تفاعلية عن {}. أعطني المرحلة الأولى فقط (الشكوى والتاريخ) واسألني ماذا أفعل. لا تكشف التشخيص. بعد كل قرار مني قيّمه ثم افتح المرحلة التالية: الفحص، ثم الفحوصات، ثم التشخيص، ثم العلاج، وفي الآخر أعطني تقييمي.",
+}
+for col, (label, text) in zip(st.columns(2) + st.columns(2) + st.columns(2), asks.items()):
+    if col.button(label, use_container_width=True):
+        if topic:
+            quick = text.format(topic)
+        else:
+            st.warning("اكتب الموضوع أول.")
+with st.expander("⚖️ فرّق لي"):
+    a = st.text_input("الأول")
+    b = st.text_input("التاني")
+    if st.button("اعمل الجدول") and a and b:
+        quick = f"فرق لي بين {a} و {b} في جدول قصير."
+
+with st.expander("🚨 وضع إنقاذ الامتحان"):
+    subject = st.text_input("المادة أو المواضيع", key="exam_subject")
+    days = st.number_input("باقي كم يوم؟", 1, 60, 3)
+    hours = st.number_input("كم ساعة في اليوم؟", 1, 16, 6)
+    if st.button("اعمل الخطة") and subject:
+        quick = (f"عندي {days} أيام لامتحان {subject}، وأقدر أذاكر {hours} ساعات في اليوم. "
+                 "اعمل خطة بالساعات لكل يوم، ورتب الأولويات حسب المهم في الملفات، وخلي وقت مراجعة وراحة، "
+                 "وفي آخر كل يوم اختبار. بعد الخطة قل لي أكتب (اختبرني في اليوم 1) لما أخلص.")
+
+with st.expander("🖼️ افهم الصورة"):
+    picture = st.file_uploader("ارفع صورة طبية أو رسم (لحدي 5MB، بدون اسم أو بيانات مريض)", type=["jpg", "jpeg", "png", "webp"])
+    left, right = st.columns(2)
+    explain_pic = left.button("📖 اشرح الصورة", use_container_width=True)
+    quiz_pic = right.button("❓ اختبرني فيها", use_container_width=True)
+    if (explain_pic or quiz_pic) and picture:
+        if picture.size > 5_000_000:
+            st.error("الصورة كبيرة. صغرها أو خد ليها screenshot.")
+        else:
+            kind = "image/png" if picture.name.lower().endswith("png") else "image/webp" if picture.name.lower().endswith("webp") else "image/jpeg"
+            st.session_state.picture = (current["id"], types.Part.from_bytes(data=picture.getvalue(), mime_type=kind))
+            if explain_pic:
+                quick = "اشرح الصورة المرفقة جزء جزء. لو في جزء ما واضح قل ما واضح ولا تخمن."
+            else:
+                quick = "اختبرني على العلامات في الصورة المرفقة: اسألني سؤالاً واحداً كل مرة ولا تكشف الإجابة حتى أجاوب."
+
+q = st.chat_input("أو اكتب سؤالك هنا...") or quick
 if q:
-    st.chat_message("user").write(q)
-    history = st.session_state.chat[-8:] + [("user", q)]
+    chat_area.chat_message("user").write(q)
+    # نحتفظ بأول رسالتين (الخطة أو بداية الحالة) مع آخر الرسائل
+    old = st.session_state.chat
+    history = (old if len(old) <= 16 else old[:2] + old[-14:]) + [("user", q)]
     contents = [types.Content(role=r, parts=[types.Part(text=x)]) for r, x in history]
+    has_picture = st.session_state.get("picture", ("", None))[0] == current["id"]
+    if has_picture:
+        contents[-1] = types.Content(role="user", parts=[st.session_state.picture[1], types.Part(text=q)])
     config = types.GenerateContentConfig(
         system_instruction=RULES,
         tools=[types.Tool(file_search=types.FileSearch(file_search_store_names=[store]))])
     answer = None
     error = ""
-    with st.spinner("لحظة..."):
-        models = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"]
-        for attempt, model in enumerate(models * 2):
-            if attempt == len(models):
-                time.sleep(10)
+    message = chat_area.chat_message("assistant")
+    live = message.empty()
+    live.markdown("⏳ لحظة...")
+    models = ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.6-flash"]
+    for model in models:
+        try:
+            # الإجابة تنزل أول بأول
+            parts, text = [], ""
             try:
-                response = client.models.generate_content(model=model, contents=contents, config=config)
-                answer = response.text
-                if answer:
-                    ref = sources(response)
-                    break
-                error = "إجابة فارغة"
-            except Exception as e:
-                error = str(e)
+                for piece in client.models.generate_content_stream(model=model, contents=contents, config=config):
+                    parts.append(piece)
+                    text += piece.text or ""
+                    live.markdown(text)
+            except Exception:
+                if text:
+                    text += "\n\n⚠️ الاتصال انقطع وما اكتملت الإجابة."
+                elif not has_picture:
+                    raise
+                else:
+                    parts = [client.models.generate_content(
+                        model=model, contents=contents, config=types.GenerateContentConfig(system_instruction=RULES))]
+                    text = parts[0].text or ""
+            answer = text
+            if answer:
+                ref = sources(parts)
+                break
+            error = "إجابة فارغة"
+        except Exception as e:
+            error = str(e)
     if answer:
         st.session_state.chat += [("user", q), ("model", answer)]
-        st.session_state.refs[len(st.session_state.chat) - 1] = ref
-        message = st.chat_message("assistant")
-        message.write(answer)
+        st.session_state.refs[str(len(st.session_state.chat) - 1)] = ref
+        st.session_state.chats.remove(current)
+        st.session_state.chats.insert(0, current)
+        live.empty()
+        show(message, answer)
         message.markdown(ref)
     else:
+        live.empty()
         if "503" in error:
             st.error("في ضغط على Google هسي. انتظري دقيقتين وأرسلي السؤال تاني.")
         elif "429" in error:
             st.error("وصلنا حد الأسئلة المجاني. جربوا بعدين أو بكرة.")
         else:
             st.error("حصل خطأ: " + error)
+
+last = next((t for r, t in reversed(st.session_state.chat) if r == "model"), None)
+if last:
+    data = json.dumps(re.sub(r"```.*?```", "", last, flags=re.S).replace("*", "").replace("#", "").replace("|", " ")).replace("<", "\\u003c")
+    components.html(f"""<button onclick='go()'>🔊 اسمع وذاكر</button> <button onclick='speechSynthesis.cancel()'>⏹ وقّف</button>
+<script>function go(){{speechSynthesis.cancel();for(const t of {data}.split("\\n")){{if(!t.trim())continue;const u=new SpeechSynthesisUtterance(t);u.lang=/[\\u0600-\\u06FF]/.test(t)?"ar":"en-US";speechSynthesis.speak(u)}}}}</script>""", height=50)
+
+# لازم يكون في آخر الملف عشان يحفظ آخر إجابة
+payload = None
+if st.session_state.loaded:
+    payload = json.dumps([c for c in st.session_state.chats if c["chat"]], ensure_ascii=False)
+result = history_box(key="history", data={"chats": payload}, on_saved_change=lambda: None)
+if not st.session_state.loaded and result.saved is not None:
+    old = json.loads(result.saved)
+    st.session_state.loaded = True
+    if old:
+        mine = [c for c in st.session_state.chats if c["chat"]]
+        st.session_state.chats = mine + old
+        if not mine:
+            st.session_state.current = old[0]["id"]
+    st.rerun()
